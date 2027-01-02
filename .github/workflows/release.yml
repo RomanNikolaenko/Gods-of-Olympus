@@ -1,0 +1,62 @@
+# Тег vX.Y.Z збирає гру й публікує реліз, який знайде автооновлення.
+#
+# Лише дії самого GitHub (actions/*): у цієї збірки є доступ до ключа підпису.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # checkout приносить тег без повідомлення, а з нього — «Що нового».
+      - name: Fetch the tag message
+        run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          }
+
+      - run: rustup toolchain install stable --profile minimal
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-
+
+      # Гра окремо від інструментів: разом вони перезбирали б рушій з іншими можливостями.
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked -p updater -p installer -p release
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p installer
+
+      - name: Pack and sign
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          export RELEASE_NOTES="$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")"
+          cargo run --release --locked -p release -- pack
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")"
+          gh release create "$GITHUB_REF_NAME" target/release/dist/* --title "Gods of Olympus ${GITHUB_REF_NAME#v}" --notes "$notes"

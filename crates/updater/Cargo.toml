@@ -1,0 +1,23 @@
+[package]
+name = "updater"
+description = "Перевірка підпису та заміна файлів гри"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Пошук і завантаження оновлень. Інсталятору вони не потрібні.
+online = ["dep:semver", "dep:serde", "dep:ureq"]
+
+[dependencies]
+minisign-verify = "0.3"
+semver = { version = "1", features = ["serde"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+# TLS і сертифікати — системні.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "json"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Чистий Rust для стиснення: сам zip його не вмикає.
+flate2 = "1"
+
+[dev-dependencies]
+minisign = "0.11"
+serde_json = "1"
