@@ -1,17 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod dialog;
+mod adventures;
 mod game;
+mod heroes;
 #[cfg(windows)]
 mod icon;
-mod loading;
-mod menu;
-mod save_screen;
 mod saves;
+mod screens;
 mod settings;
-mod settings_screen;
-mod temple;
-mod update;
+mod ui;
 
 use bevy::{prelude::*, render::RenderPlugin};
 
@@ -36,23 +33,15 @@ fn main() {
             title: "Gods of Olympus".into(),
             mode: settings.window_mode(),
             present_mode: settings.present_mode(),
+            // Вікно покаже екран завантаження, коли той буде повністю намальований.
+            visible: false,
             ..default()
         }),
         ..default()
     }))
     .insert_resource(settings)
     .init_state::<GameState>()
-    .add_plugins((
-        loading::plugin,
-        menu::plugin,
-        game::plugin,
-        dialog::plugin,
-        settings::plugin,
-        settings_screen::plugin,
-        temple::plugin,
-        save_screen::plugin,
-        update::plugin,
-    ));
+    .add_plugins((game::plugin, settings::plugin, ui::plugin, screens::plugin));
 
     #[cfg(windows)]
     app.add_systems(Startup, icon::set_window_icon);

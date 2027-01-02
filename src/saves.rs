@@ -16,6 +16,12 @@ pub const AUTOSAVE: usize = 0;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Save {
+    /// Ім'я героя; у найперших збереженнях його не було.
+    #[serde(default)]
+    pub hero: String,
+    /// Яку пригоду він проходить: `Adventure::id`.
+    #[serde(default)]
+    pub adventure: String,
     /// Коли збережено, у секундах Unix.
     pub saved_at: i64,
     /// Час у грі.
@@ -39,7 +45,7 @@ impl Save {
 }
 
 /// Гра, що триває зараз, і слот, у який вона збережеться.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct Session {
     pub slot: usize,
     pub save: Save,
@@ -122,6 +128,17 @@ pub fn delete(slot: usize) -> io::Result<()> {
     delete_from(&dir(), slot)
 }
 
+/// Слоти, у яких збережено ігри героя `hero`.
+pub fn slots_of(hero: &str) -> Vec<usize> {
+    slots_in(&dir(), hero)
+}
+
+fn slots_in(dir: &Path, hero: &str) -> Vec<usize> {
+    (0..SLOTS)
+        .filter(|slot| matches!(read_from(dir, *slot), Slot::Saved(save) if save.hero == hero))
+        .collect()
+}
+
 fn delete_from(dir: &Path, slot: usize) -> io::Result<()> {
     fs::remove_file(state_path(dir, slot))?;
     // Мініатюри може й не бути.
@@ -137,6 +154,8 @@ mod tests {
     fn slots_are_written_read_and_deleted_independently() {
         let dir = env::temp_dir().join(format!("gods-saves-{}", std::process::id()));
         let save = Save {
+            hero: "Ахіллес".into(),
+            adventure: "trojan_war".into(),
             saved_at: 1_800_000_000,
             played_secs: 45_932.7,
             camera_angle: 1.5,
@@ -149,6 +168,8 @@ mod tests {
         assert_eq!(save.played(), "12:45:32");
 
         fs::write(state_path(&dir, 2), "{").unwrap();
+        assert_eq!(slots_in(&dir, "Ахіллес"), [1]);
+        assert!(slots_in(&dir, "Персей").is_empty());
         assert!(matches!(read_from(&dir, 2), Slot::Damaged));
 
         delete_from(&dir, 1).unwrap();

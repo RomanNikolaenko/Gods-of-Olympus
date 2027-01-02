@@ -1,7 +1,10 @@
 //! Модальне вікно на мармуровій плиті: заголовок, текст і ряд кнопок-стрічок.
 
+use std::sync::Arc;
+
 use bevy::{
     camera::{ImageRenderTarget, RenderTarget},
+    ecs::system::SystemParam,
     input_focus::{
         InputFocus,
         tab_navigation::{TabGroup, TabIndex},
@@ -13,11 +16,12 @@ use bevy::{
     ui_widgets::Activate,
 };
 
-use crate::{
-    GameState,
-    menu::{BRONZE, MainContent, MenuAction, label_font},
-    temple::Screen,
+use super::{
+    ribbon::Highlight,
+    screen::Screen,
+    theme::{BRONZE, fullscreen, label_font},
 };
+use crate::GameState;
 
 pub fn plugin(app: &mut App) {
     app.add_systems(Update, close_with_escape)
@@ -33,14 +37,16 @@ pub fn plugin(app: &mut App) {
 }
 
 const PANEL: &str = "images/ui/panel.webp";
+/// Темність тла під вікном і під попапом.
 pub const BACKDROP_ALPHA: f32 = 0.85;
+pub const POPUP_BACKDROP_ALPHA: f32 = 0.6;
 /// Вміст завжди вищий за своє тло, а попап над вікном — за обидва його шари.
 pub const WINDOW_Z: i32 = 2;
 pub const POPUP_Z: i32 = 4;
 /// Тло й вміст з'являються одночасно і зникають теж разом.
 const BACKDROP_SECS: f32 = 0.15;
-const CONTENT_SECS: f32 = 0.15;
-const CLOSE_SECS: f32 = 0.15;
+const CONTENT_SECS: f32 = 0.2;
+const CLOSE_SECS: f32 = 0.2;
 
 /// Вікно зараз проявляється або зникає. Числа — від 0 (не видно) до 1.
 #[derive(Component)]
@@ -75,6 +81,38 @@ struct Backdrop {
 /// Напівпрозоре тло: не пропускає кліки до меню, а клік по ньому закриває вікно.
 #[derive(Component)]
 struct BackdropOf(Entity);
+
+/// Екран, до якого повертає «Назад»: функція відкриває його знову.
+#[derive(Component, Clone)]
+pub struct Previous(Arc<dyn Fn(&mut Commands, &AssetServer) + Send + Sync>);
+
+impl Previous {
+    pub fn new(open: impl Fn(&mut Commands, &AssetServer) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(open))
+    }
+}
+
+/// Вміст головного меню під вікнами: поки відкрите вікно, його кнопки не діють.
+#[derive(Component)]
+pub struct Underlay;
+
+/// Клік по тлу не закриває вікна: лише «Назад» або Esc.
+#[derive(Component)]
+pub struct IgnoreBackdrop;
+
+/// Найвище вікно, якому належить клавіатура.
+#[derive(SystemParam)]
+pub struct TopDialog<'w, 's> {
+    dialogs: Query<'w, 's, (Entity, &'static GlobalZIndex, Has<Fade>), With<Dialog>>,
+}
+
+impl TopDialog<'_, '_> {
+    /// Поки вікно проявляється, клавіші ще належать тому, що його відкрило.
+    pub fn ready(&self) -> Option<Entity> {
+        let (dialog, _, fading) = self.dialogs.iter().max_by_key(|(_, index, _)| index.0)?;
+        (!fading).then_some(dialog)
+    }
+}
 
 /// Вікно, яке гравець зараз не може закрити.
 #[derive(Component)]
@@ -169,13 +207,10 @@ pub fn root(backdrop: f32, z: i32) -> impl Bundle {
         // Повз плиту клік потрапляє на тло.
         Pickable::IGNORE,
         Node {
-            position_type: PositionType::Absolute,
-            width: percent(100),
-            height: percent(100),
             flex_direction: FlexDirection::Column,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            ..default()
+            ..fullscreen()
         },
     )
 }
@@ -189,12 +224,7 @@ fn add_backdrop(
         backdrop.entity = commands
             .spawn((
                 BackdropOf(added.entity),
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: percent(100),
-                    height: percent(100),
-                    ..default()
-                },
+                fullscreen(),
                 BackgroundColor(Color::NONE),
                 GlobalZIndex(index.0 - 1),
             ))
@@ -256,12 +286,7 @@ fn add_layer(
     let (camera, image) = layer_camera(&mut commands, &mut images, &window);
     let view = commands
         .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                ..default()
-            },
+            fullscreen(),
             ImageNode {
                 image: image.clone(),
                 color: Color::NONE,
@@ -310,14 +335,52 @@ pub fn close(commands: &mut Commands, dialog: Entity) {
         });
 }
 
+/// Закриває `old`, на місці якого щойно відкрився інший екран. Темне тло переходить
+/// до нього відразу, щоб під час заміни картина позаду не блимала.
+pub fn switch(commands: &mut Commands, old: Entity) {
+    commands.queue(move |world: &mut World| {
+        let mut opened = world.query_filtered::<(Entity, &mut Fade), With<Dialog>>();
+        for (entity, mut fade) in opened.iter_mut(world) {
+            if entity != old {
+                fade.backdrop = 1.0;
+            }
+        }
+        close(&mut world.commands(), old);
+        world.flush();
+        if let Some(mut fade) = world.get_mut::<Fade>(old) {
+            fade.backdrop = 0.0;
+        }
+    });
+}
+
+/// «Назад»: повертає до попереднього екрана, а якщо його немає, просто закриває вікно.
+fn back(commands: &mut Commands, dialog: Entity) {
+    commands.queue(move |world: &mut World| {
+        let Some(previous) = world.get::<Previous>(dialog).cloned() else {
+            close(&mut world.commands(), dialog);
+            return;
+        };
+        let assets = world.resource::<AssetServer>().clone();
+        let mut commands = world.commands();
+        previous.0(&mut commands, &assets);
+        switch(&mut commands, dialog);
+    });
+}
+
 /// Поки вікно відкрите, клавіатура не дістається до кнопок меню під ним.
 fn on_open(
     _: On<Add<Dialog>>,
     mut commands: Commands,
-    menu_buttons: Query<Entity, With<MenuAction>>,
+    menu: Query<Entity, With<Underlay>>,
+    children: Query<&Children>,
+    ribbons: Query<(), With<Highlight>>,
     mut focus: ResMut<InputFocus>,
 ) {
-    for button in &menu_buttons {
+    for button in menu
+        .iter()
+        .flat_map(|menu| children.iter_descendants(menu))
+        .filter(|entity| ribbons.contains(*entity))
+    {
         commands.entity(button).remove::<TabIndex>();
     }
     focus.clear();
@@ -328,7 +391,9 @@ fn on_close(
     dialogs: Query<Entity, With<Dialog>>,
     backdrops: Query<&Backdrop>,
     mut commands: Commands,
-    menu_buttons: Query<Entity, With<MenuAction>>,
+    menu: Query<Entity, With<Underlay>>,
+    children: Query<&Children>,
+    ribbons: Query<(), With<Highlight>>,
     mut focus: ResMut<InputFocus>,
 ) {
     // Тло, що зникає, вже не заважає меню.
@@ -341,7 +406,11 @@ fn on_close(
     if dialogs.iter().any(|dialog| dialog != closed.entity) {
         return;
     }
-    for button in &menu_buttons {
+    for button in menu
+        .iter()
+        .flat_map(|menu| children.iter_descendants(menu))
+        .filter(|entity| ribbons.contains(*entity))
+    {
         // Меню могло зникнути разом із вікном.
         commands.entity(button).try_insert(TabIndex(0));
     }
@@ -360,21 +429,21 @@ fn on_close_button(
             .iter_ancestors(activate.entity)
             .find(|entity| dialogs.contains(*entity))
     {
-        close(&mut commands, dialog);
+        back(&mut commands, dialog);
     }
 }
 
-/// Клік по тлу за межами плити закриває вікно.
+/// Клік по тлу за межами плити закриває вікно, якщо воно це дозволяє.
 fn on_backdrop_click(
     click: On<PointerClick>,
     backdrops: Query<&BackdropOf>,
-    dialogs: Query<(), (With<Dialog>, Without<Locked>)>,
+    dialogs: Query<(), (With<Dialog>, Without<Locked>, Without<IgnoreBackdrop>)>,
     mut commands: Commands,
 ) {
     if let Ok(backdrop) = backdrops.get(click.entity)
         && dialogs.contains(backdrop.0)
     {
-        close(&mut commands, backdrop.0);
+        back(&mut commands, backdrop.0);
     }
 }
 
@@ -386,7 +455,7 @@ fn fade(
     mut dialogs: Query<(Entity, &mut Fade, &Backdrop, &Layer, Has<Screen>)>,
     mut views: Query<&mut ImageNode>,
     mut backdrops: Query<&mut BackgroundColor, With<BackdropOf>>,
-    mut menu: Query<&mut Visibility, With<MainContent>>,
+    mut menu: Query<&mut Visibility, With<Underlay>>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let frame = time.delta_secs();
@@ -405,26 +474,29 @@ fn fade(
         let delta = frame.min(1.0 / 30.0);
         let (content, dark) = match fade.closing {
             true => (-delta / CLOSE_SECS, -delta / CLOSE_SECS),
-            false => (delta / CONTENT_SECS, delta / BACKDROP_SECS),
+            // `max`: тривалість може бути й нульовою.
+            false => (
+                delta / CONTENT_SECS,
+                delta.max(f32::EPSILON) / BACKDROP_SECS,
+            ),
         };
         fade.content = (fade.content + content).clamp(0.0, 1.0);
         fade.backdrop = (fade.backdrop + dark).clamp(0.0, 1.0);
 
-        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
         if let Ok(mut image) = views.get_mut(layer.view) {
-            image.color = Color::WHITE.with_alpha(smooth(fade.content));
+            image.color = Color::WHITE.with_alpha(fade.content);
         }
         if let Ok(mut color) = backdrops.get_mut(backdrop.entity) {
-            color.0 = Color::BLACK.with_alpha(backdrop.alpha * smooth(fade.backdrop));
+            color.0 = Color::BLACK.with_alpha(backdrop.alpha * fade.backdrop);
+        }
+        // Екран стає на місце меню, тож вони не повинні просвічувати одне крізь одне.
+        if is_screen && !fade.closing {
+            for mut visibility in &mut menu {
+                visibility.set_if_neq(Visibility::Hidden);
+            }
         }
         if !fade.closing && fade.content >= 1.0 && fade.backdrop >= 1.0 {
             commands.entity(root).remove::<Fade>();
-            // Екран повністю закрив меню собою.
-            if is_screen {
-                for mut visibility in &mut menu {
-                    *visibility = Visibility::Hidden;
-                }
-            }
         } else if fade.closing && fade.content <= 0.0 && fade.backdrop <= 0.0 {
             commands.entity(root).despawn();
         }
@@ -440,6 +512,6 @@ fn close_with_escape(
     if keys.just_pressed(KeyCode::Escape)
         && let Some((dialog, _, false)) = dialogs.iter().max_by_key(|(_, index, _)| index.0)
     {
-        close(&mut commands, dialog);
+        back(&mut commands, dialog);
     }
 }

@@ -145,7 +145,7 @@ fn orbit_camera(
 
 /// Знімок екрана для збереження вже робиться.
 #[derive(Component)]
-struct Leaving;
+pub struct Leaving;
 
 /// Esc зберігає гру й повертає в меню.
 fn return_to_menu(

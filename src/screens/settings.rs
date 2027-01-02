@@ -8,14 +8,18 @@ use bevy::{
 };
 
 use crate::{
-    dialog::{CloseButton, Dialog, Fade},
-    menu::{BRONZE, label_font},
     settings::{Level, Settings},
-    temple::{self, ButtonFace, Footer, FooterFocus, key_button, laurel, plate, text},
+    ui::{
+        BRONZE, ButtonFace, FooterFocus, Frame, Key, KeyButton, List, ListRow, SelectedOnly, UiSet,
+        centered,
+        dialog::{CloseButton, Dialog, TopDialog},
+        footer, label_font, laurels, list_row, plate, spawn_screen, text,
+    },
 };
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(Update, (handle_keys, show_values).chain())
+    app.add_systems(Update, handle_keys.in_set(UiSet::Keys))
+        .add_systems(Update, show_values.in_set(UiSet::Show))
         .add_observer(on_activate);
 }
 
@@ -216,50 +220,36 @@ struct SettingsScreen {
     /// Зміни, які ще не застосовано.
     draft: Settings,
     tab: usize,
-    /// Рядок у фокусі клавіатури; спершу його немає.
-    row: Option<usize>,
     monitor: UVec2,
     /// Плита, на якій лежать рядки вкладки.
     sheet: Entity,
 }
 
 impl SettingsScreen {
-    fn field(&self) -> Option<Field> {
-        Some(TABS[self.tab].1[self.row?])
+    fn field(&self, row: usize) -> Field {
+        TABS[self.tab].1[row]
     }
 
-    /// Змінює на крок значення рядка у фокусі.
-    fn step(&mut self, forward: bool) {
-        if let Some(field) = self.field() {
-            field.step(&mut self.draft, forward, self.monitor);
-        }
+    /// Змінює на крок значення рядка.
+    fn step(&mut self, row: usize, forward: bool) {
+        self.field(row).step(&mut self.draft, forward, self.monitor);
     }
 }
-
-#[derive(Component)]
-struct TabButton(usize);
-
-#[derive(Component)]
-struct TabLaurel(usize);
-
-#[derive(Component)]
-struct RowControl(usize);
 
 #[derive(Component)]
 struct ValueText(usize);
 
-/// Стрілка біля значення.
 #[derive(Component)]
-struct StepButton {
-    row: usize,
-    forward: bool,
+enum Action {
+    Tab(usize),
+    /// Стрілка біля значення рядка.
+    Step {
+        row: usize,
+        forward: bool,
+    },
+    Reset,
+    Apply,
 }
-
-#[derive(Component)]
-struct ResetButton;
-
-#[derive(Component)]
-struct ApplyButton;
 
 pub fn open(
     commands: &mut Commands,
@@ -267,11 +257,12 @@ pub fn open(
     settings: &Settings,
     monitor: Option<&Monitor>,
 ) {
-    let (root, body) = temple::spawn_screen(
+    let (root, body) = spawn_screen(
         commands,
         assets,
         "НАЛАШТУВАННЯ",
         "НАЛАШТУВАННЯ ГРИ ТА ГРАФІКИ",
+        Frame::Narrow,
     );
     let tabs = commands
         .spawn(Node {
@@ -281,7 +272,7 @@ pub fn open(
         .with_children(|tabs| {
             for (index, (name, _)) in TABS.iter().enumerate() {
                 tabs.spawn((
-                    TabButton(index),
+                    Action::Tab(index),
                     Button,
                     ButtonFace::default(),
                     Hovered::default(),
@@ -289,9 +280,7 @@ pub fn open(
                         height: px(40),
                         flex_grow: 1.0,
                         flex_basis: px(0),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        ..default()
+                        ..centered()
                     },
                     children![
                         (
@@ -299,8 +288,7 @@ pub fn open(
                             label_font(assets, 14.0, 750),
                             TextColor(BRONZE)
                         ),
-                        (TabLaurel(index), laurel(assets, false, 26.0, px(7), px(7))),
-                        (TabLaurel(index), laurel(assets, true, 26.0, px(7), px(7))),
+                        (SelectedOnly, laurels(assets, 26.0, px(7), px(7))),
                     ],
                 ));
             }
@@ -319,29 +307,35 @@ pub fn open(
         .id();
     let footer = commands
         .spawn((
-            Footer::new(2),
-            Node {
-                justify_content: JustifyContent::SpaceBetween,
-                ..default()
-            },
+            footer(2),
             children![
-                (CloseButton, key_button(assets, "ESC", "НАЗАД", ())),
-                (ResetButton, key_button(assets, "R", "СКИНУТИ", ())),
-                (ApplyButton, key_button(assets, "ENTER", "ЗАСТОСУВАТИ", ())),
+                (CloseButton, KeyButton::new(Key::Esc, "НАЗАД").build(assets)),
+                (
+                    Action::Reset,
+                    KeyButton::new(Key::R, "СКИНУТИ").build(assets)
+                ),
+                (
+                    Action::Apply,
+                    KeyButton::new(Key::Enter, "ЗАСТОСУВАТИ")
+                        .primary()
+                        .build(assets)
+                ),
             ],
         ))
         .id();
     commands.entity(body).add_children(&[tabs, sheet, footer]);
     spawn_rows(commands, assets, sheet, 0);
-    commands.entity(root).insert(SettingsScreen {
-        draft: settings.clone(),
-        tab: 0,
-        row: None,
-        monitor: monitor.map_or(UVec2::new(1920, 1080), |monitor| {
-            UVec2::new(monitor.physical_width, monitor.physical_height)
-        }),
-        sheet,
-    });
+    commands.entity(root).insert((
+        SettingsScreen {
+            draft: settings.clone(),
+            tab: 0,
+            monitor: monitor.map_or(UVec2::new(1920, 1080), |monitor| {
+                UVec2::new(monitor.physical_width, monitor.physical_height)
+            }),
+            sheet,
+        },
+        List::plain(TABS[0].1.len()),
+    ));
 }
 
 fn spawn_rows(commands: &mut Commands, assets: &AssetServer, sheet: Entity, tab: usize) {
@@ -376,21 +370,16 @@ fn spawn_rows(commands: &mut Commands, assets: &AssetServer, sheet: Entity, tab:
 fn spawn_control(row: &mut ChildSpawnerCommands, assets: &AssetServer, index: usize, field: Field) {
     let is_toggle = field.toggle(&mut Settings::default()).is_some();
     let is_key = matches!(field, Field::Key(..));
-    let mut control = row.spawn((
-        RowControl(index),
-        ButtonFace::default(),
-        Node {
-            width: px(if is_toggle { 96 } else { 196 }),
-            height: px(31),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-    ));
+    let mut control = row.spawn(Node {
+        width: px(if is_toggle { 96 } else { 196 }),
+        height: px(31),
+        ..centered()
+    });
     // Підказку клавіші не натиснути, тож і на курсор вона не відгукується.
-    if !is_key {
-        control.insert((Button, Hovered::default()));
-    }
+    match is_key {
+        true => control.insert(ButtonFace::default()),
+        false => control.insert(list_row(index, ButtonFace::default())),
+    };
     control.with_children(|control| {
         control.spawn((ValueText(index), text(assets, "", 14.0)));
         if is_key || is_toggle {
@@ -402,7 +391,7 @@ fn spawn_control(row: &mut ChildSpawnerCommands, assets: &AssetServer, index: us
                 true => (auto(), px(2)),
             };
             control.spawn((
-                StepButton {
+                Action::Step {
                     row: index,
                     forward: mirrored,
                 },
@@ -416,9 +405,7 @@ fn spawn_control(row: &mut ChildSpawnerCommands, assets: &AssetServer, index: us
                     top: px(2),
                     bottom: px(2),
                     width: px(28),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    ..default()
+                    ..centered()
                 },
                 children![(
                     Text::new(if mirrored { "›" } else { "‹" }),
@@ -434,11 +421,12 @@ fn switch_tab(
     commands: &mut Commands,
     assets: &AssetServer,
     screen: &mut SettingsScreen,
+    list: &mut List,
     tab: usize,
 ) {
     if tab != screen.tab {
         screen.tab = tab;
-        screen.row = None;
+        *list = List::plain(TABS[tab].1.len());
         commands.entity(screen.sheet).despawn_children();
         spawn_rows(commands, assets, screen.sheet, tab);
     }
@@ -455,92 +443,76 @@ fn apply(screen: &SettingsScreen, settings: &mut ResMut<Settings>) {
 
 fn on_activate(
     activate: On<Activate>,
-    tabs: Query<&TabButton>,
-    steps: Query<&StepButton>,
-    controls: Query<&RowControl>,
-    reset: Query<(), With<ResetButton>>,
-    apply_button: Query<(), With<ApplyButton>>,
-    mut screen: Query<&mut SettingsScreen, With<Dialog>>,
+    actions: Query<&Action>,
+    rows: Query<&ListRow>,
+    mut screen: Query<(Entity, &mut SettingsScreen, &mut List), With<Dialog>>,
     mut footer: FooterFocus,
     mut settings: ResMut<Settings>,
     mut commands: Commands,
     assets: Res<AssetServer>,
 ) {
-    let Ok(mut screen) = screen.single_mut() else {
+    let Ok((root, mut screen, mut list)) = screen.single_mut() else {
         return;
     };
     let screen = &mut *screen;
-    let button = activate.entity;
-    if tabs.contains(button) || steps.contains(button) || controls.contains(button) {
-        footer.set(false);
+    // Клік по самому значенню перемикає лише «увімкнено — вимкнено».
+    if let Ok(row) = rows.get(activate.entity)
+        && let Some(value) = screen.field(row.0).toggle(&mut screen.draft)
+    {
+        *value = !*value;
     }
-    if let Ok(tab) = tabs.get(button) {
-        switch_tab(&mut commands, &assets, screen, tab.0);
-    } else if let Ok(step) = steps.get(button) {
-        screen.row = Some(step.row);
-        screen.step(step.forward);
-    } else if let Ok(control) = controls.get(button) {
-        // Клік по самому значенню перемикає лише «увімкнено — вимкнено».
-        screen.row = Some(control.0);
-        if let Some(field) = screen.field()
-            && let Some(value) = field.toggle(&mut screen.draft)
-        {
-            *value = !*value;
+    match actions.get(activate.entity) {
+        Ok(Action::Tab(tab)) => {
+            footer.set(root, false);
+            switch_tab(&mut commands, &assets, screen, &mut list, *tab);
         }
-    } else if reset.contains(button) {
-        screen.draft = Settings::default();
-    } else if apply_button.contains(button) {
-        apply(screen, &mut settings);
+        Ok(Action::Step { row, forward }) => {
+            footer.set(root, false);
+            list.selected = Some(*row);
+            screen.step(*row, *forward);
+        }
+        Ok(Action::Reset) => screen.draft = Settings::default(),
+        Ok(Action::Apply) => apply(screen, &mut settings),
+        Err(_) => {}
     }
 }
 
+/// Стрілки ліворуч і праворуч змінюють значення, Tab — вкладку.
 fn handle_keys(
     keys: Res<ButtonInput<KeyCode>>,
-    // Поки екран проявляється, Enter ще належить кнопці меню, яка його відкрила.
-    mut screen: Query<&mut SettingsScreen, (With<Dialog>, Without<Fade>)>,
+    top: TopDialog,
+    mut screens: Query<(&mut SettingsScreen, &mut List)>,
     mut footer: FooterFocus,
-    mut settings: ResMut<Settings>,
     mut commands: Commands,
     assets: Res<AssetServer>,
 ) {
-    let Ok(mut screen) = screen.single_mut() else {
+    let Some(root) = top.ready() else {
         return;
     };
-    let screen = &mut *screen;
-    let rows = TABS[screen.tab].1.len();
-    if footer.handle(&keys) {
+    let Ok((mut screen, mut list)) = screens.get_mut(root) else {
         return;
-    }
-    if let Some(row) = footer.step_rows(&keys, screen.row, rows) {
-        screen.row = Some(row);
-    } else if keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::ArrowRight]) {
-        screen.step(keys.just_pressed(KeyCode::ArrowRight));
+    };
+    if keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::ArrowRight]) {
+        if let Some(row) = list.selected
+            && !footer.is_focused(root)
+        {
+            screen.step(row, keys.just_pressed(KeyCode::ArrowRight));
+        }
     } else if keys.just_pressed(KeyCode::Tab) {
         let back = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         let step = if back { TABS.len() - 1 } else { 1 };
         let tab = (screen.tab + step) % TABS.len();
-        footer.set(false);
-        switch_tab(&mut commands, &assets, screen, tab);
-    } else if keys.just_pressed(KeyCode::KeyR) {
-        screen.draft = Settings::default();
-    } else if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
-        apply(screen, &mut settings);
+        footer.set(root, false);
+        switch_tab(&mut commands, &assets, &mut screen, &mut list, tab);
     }
 }
 
-/// Показує поточні значення, вибраний рядок і вкладку.
+/// Показує поточні значення, вибрану вкладку та чи є що застосувати.
 fn show_values(
     screen: Query<&SettingsScreen>,
-    footers: Query<&Footer>,
     settings: Res<Settings>,
     mut values: Query<(&ValueText, &mut Text)>,
-    mut faces: Query<(
-        &mut ButtonFace,
-        Option<&TabButton>,
-        Option<&RowControl>,
-        Has<ApplyButton>,
-    )>,
-    mut laurels: Query<(&mut Visibility, &TabLaurel)>,
+    mut faces: Query<(&mut ButtonFace, Option<&Action>, Option<&ListRow>)>,
 ) {
     let Ok(screen) = screen.single() else {
         return;
@@ -548,35 +520,20 @@ fn show_values(
     let fields = TABS[screen.tab].1;
     for (value, mut text) in &mut values {
         // Рядки попередньої вкладки можуть існувати ще мить.
-        let Some(field) = fields.get(value.0) else {
-            continue;
-        };
-        let label = field.value(&screen.draft, screen.monitor);
-        if text.0 != label {
-            text.0 = label;
+        if let Some(field) = fields.get(value.0) {
+            text.set_if_neq(Text(field.value(&screen.draft, screen.monitor)));
         }
     }
     let mut draft = screen.draft.clone();
-    let in_footer = footers.iter().any(Footer::is_focused);
-    for (mut face, tab, row, is_apply) in &mut faces {
-        if let Some(tab) = tab {
-            face.selected = tab.0 == screen.tab;
-        } else if let Some(row) = row {
-            let Some(field) = fields.get(row.0) else {
-                continue;
-            };
-            face.selected = field.toggle(&mut draft).is_some_and(|value| *value);
-            face.focused =
-                Some(row.0) == screen.row && !in_footer && !matches!(field, Field::Key(..));
-        } else if is_apply {
-            face.selected = screen.draft != *settings;
+    for (mut face, action, row) in &mut faces {
+        match action {
+            Some(Action::Tab(tab)) => face.selected = *tab == screen.tab,
+            Some(Action::Apply) => face.selected = screen.draft != *settings,
+            _ => {}
         }
-    }
-    for (mut visibility, tab) in &mut laurels {
-        visibility.set_if_neq(match tab.0 == screen.tab {
-            true => Visibility::Inherited,
-            false => Visibility::Hidden,
-        });
+        if let Some(field) = row.and_then(|row| fields.get(row.0)) {
+            face.selected = field.toggle(&mut draft).is_some_and(|value| *value);
+        }
     }
 }
 

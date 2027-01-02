@@ -1,20 +1,27 @@
 //! Екран завантаження: перед головним меню та перед грою.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
+
 use bevy::{
     asset::{LoadState, UntypedAssetId},
     prelude::*,
+    render::{Render, RenderApp, RenderSystems, render_resource::PipelineCache},
     text::LetterSpacing,
 };
 
 use crate::{
     GameState,
-    dialog::layer_camera,
-    menu::{label_font, spawn_backdrop},
-    temple::{BarFill, key_button, plate, spawn_bar},
+    ui::{
+        BarFill, Key, KeyButton, dialog::layer_camera, fullscreen, label_font, plate,
+        spawn_backdrop, spawn_bar,
+    },
 };
 
 /// Картинки самого екрана завантаження: доки їх немає, показувати нічого.
-const OWN_IMAGES: [&str; 8] = [
+const OWN_IMAGES: [&str; 9] = [
     "menu_background",
     "icon",
     "ui/frame",
@@ -23,29 +30,36 @@ const OWN_IMAGES: [&str; 8] = [
     "ui/bar",
     "ui/bar_fill",
     "ui/spark",
+    // Нею невидимий шар готує шейдер мармурової рамки.
+    "ui/plate",
 ];
 /// Решта картинок меню.
-const OTHER_IMAGES: [&str; 7] = [
+const OTHER_IMAGES: [&str; 10] = [
     "ui/temple",
     "ui/title",
     "ui/ribbon",
     "ui/panel",
-    "ui/plate",
     "ui/medallion",
     "ui/laurel",
+    "ui/temple_wide",
+    "ui/adventure",
+    "ui/meander",
+    "adventures/zeus_and_europa",
 ];
-const CAPS: &str = "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ0123456789 •…?.,:×()%’—";
-const SMALL: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
+const CAPS: &str = "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ0123456789 •…?.,:×()%’—/›";
+const SMALL: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'«»";
 const KEYS: &str = "ABCDEFGHILNORSTW";
 /// Розмір, товщина й літери написів у вікнах. Літеру нового розміру рушій малює
 /// помітно довго, тому тут, а не в мить, коли вікно відкривається.
-const LETTERS: [(f32, u16, &[&str]); 14] = [
+const LETTERS: [(f32, u16, &[&str]); 18] = [
     (28.0, 800, &[CAPS]),
     (27.0, 800, &[CAPS]),
     (26.0, 800, &[CAPS]),
     (18.0, 800, &[CAPS]),
+    (15.0, 800, &[CAPS]),
     (15.0, 750, &[CAPS]),
     (14.0, 750, &[CAPS]),
+    (14.0, 800, &[CAPS]),
     (11.0, 700, &[KEYS]),
     (22.0, 700, &["‹›"]),
     (19.0, 500, &[CAPS, SMALL]),
@@ -54,15 +68,38 @@ const LETTERS: [(f32, u16, &[&str]); 14] = [
     (15.0, 500, &[CAPS, SMALL]),
     (14.5, 500, &[CAPS, SMALL]),
     (14.0, 500, &[CAPS, SMALL, KEYS]),
+    (13.0, 500, &[CAPS, SMALL]),
+    (12.0, 500, &[CAPS, SMALL]),
 ];
 /// Коротше екран лише блимнув би.
 const MIN_SECS: f32 = 1.2;
+/// Стільки кадрів поспіль відеокарта має малювати без нових шейдерів. Запас більший
+/// за чергу кадрів, яку Windows могла б показати із запізненням.
+const SETTLED_FRAMES: u32 = 8;
 
 pub fn plugin(app: &mut App) {
     app.insert_resource(Destination(GameState::MainMenu))
         .add_systems(Startup, preload)
         .add_systems(OnEnter(GameState::Loading), spawn)
         .add_systems(Update, advance.run_if(in_state(GameState::Loading)));
+
+    let ready = ShadersReady::default();
+    app.insert_resource(ready.clone());
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render
+            .insert_resource(ready)
+            .add_systems(Render, check_shaders.in_set(RenderSystems::Cleanup));
+    }
+}
+
+/// Чи встигли завантажитися всі шейдери останнього кадру. Те, чий шейдер ще не
+/// готовий, рушій мовчки пропускає: так з екрана на мить зникала рамка.
+#[derive(Resource, Clone, Default)]
+struct ShadersReady(Arc<AtomicBool>);
+
+fn check_shaders(cache: Res<PipelineCache>, ready: Res<ShadersReady>) {
+    let waiting = cache.waiting_pipelines().next().is_some();
+    ready.0.store(!waiting, Relaxed);
 }
 
 /// Куди гра перейде після завантаження.
@@ -125,7 +162,7 @@ fn spawn(
             height: px(100),
             ..default()
         },
-        children![key_button(&assets, "ESC", "НАЗАД", ())],
+        children![KeyButton::new(Key::Esc, "НАЗАД").build(&assets)],
     ));
 
     spawn_backdrop(&mut commands, &assets, GameState::Loading)
@@ -134,12 +171,9 @@ fn spawn(
             // Емблема — посередині екрана, смуга — біля нижнього краю.
             root.spawn((
                 Node {
-                    position_type: PositionType::Absolute,
-                    width: percent(100),
-                    height: percent(100),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
-                    ..default()
+                    ..fullscreen()
                 },
                 children![(
                     ImageNode::new(assets.load("images/icon.webp")),
@@ -170,7 +204,7 @@ fn spawn(
                         color: Color::BLACK.with_alpha(0.85),
                     },
                 ));
-                spawn_bar(bottom, &assets, 430.0, ());
+                spawn_bar(bottom, &assets, 430.0);
             });
         });
 }
@@ -183,6 +217,9 @@ fn advance(
     mut commands: Commands,
     mut elapsed: Local<f32>,
     mut drawn: Local<usize>,
+    shaders: Res<ShadersReady>,
+    mut settled: Local<u32>,
+    mut window: Single<&mut Window>,
     mut screen: Single<(Entity, &mut Visibility), With<LoadingScreen>>,
     mut bar: Single<&mut BarFill>,
     mut next_state: ResMut<NextState<GameState>>,
@@ -198,6 +235,23 @@ fn advance(
     let own = count(&preloaded.own);
     if own < preloaded.own.len() {
         *elapsed = 0.0;
+        return;
+    }
+    // Вікно гри ще приховане. Спершу шейдери готує невидимий шар, тоді малюється сам
+    // екран, і лише коли всі його кадри в черзі цілі, з'являється вікно. Інакше Windows
+    // на мить показала б ранній кадр, на якому ще немає рамки.
+    if !window.visible {
+        *settled = match shaders.0.load(Relaxed) {
+            true => *settled + 1,
+            false => 0,
+        };
+        if *settled >= SETTLED_FRAMES {
+            *settled = 0;
+            match *screen.1 {
+                Visibility::Hidden => *screen.1 = Visibility::Inherited,
+                _ => window.visible = true,
+            }
+        }
         return;
     }
     screen.1.set_if_neq(Visibility::Inherited);

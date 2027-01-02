@@ -11,18 +11,16 @@ use std::{
     time::Instant,
 };
 
-use bevy::{
-    prelude::*,
-    ui::UiTransform,
-    ui_widgets::{Activate, ControlOrientation, ScrollArea, Scrollbar, ScrollbarThumb},
-};
+use bevy::{prelude::*, ui::UiTransform, ui_widgets::Activate};
 
 use crate::{
     GameState,
-    dialog::{self, CloseButton, Dialog, Locked},
-    menu::ribbon_button,
     settings::Settings,
-    temple::{self, BarFill, ButtonFace, heading, key_button, laurel, plate, spawn_bar, text},
+    ui::{
+        BarFill, ButtonFace, Frame, Key, KeyButton, centered, centered_text,
+        dialog::{self, CloseButton, Dialog, Locked},
+        heading, laurels, plate, ribbon_button, scroll, spawn_bar, spawn_screen, text,
+    },
 };
 use updater::{
     PUBLIC_KEY, clean_up,
@@ -40,7 +38,7 @@ pub fn plugin(app: &mut App) {
             )
                 .chain(),
         )
-        .add_systems(Update, (scroll_notes_with_keys, show_scrollbar, spin))
+        .add_systems(Update, spin)
         .add_observer(on_accept)
         .add_observer(on_popup_closed);
 }
@@ -77,13 +75,6 @@ struct UpdateScreen {
     status: Entity,
     footer: Entity,
 }
-
-/// Список змін, який прокручується.
-#[derive(Component)]
-struct Notes;
-
-#[derive(Component)]
-struct NotesScrollbar;
 
 #[derive(Component)]
 struct Spinner;
@@ -147,7 +138,10 @@ fn receive_events(
         commands
             .entity(screen.footer)
             .despawn_children()
-            .with_child((CloseButton, key_button(&assets, "ESC", "ЗАКРИТИ", ())));
+            .with_child((
+                CloseButton,
+                KeyButton::new(Key::Esc, "ЗАКРИТИ").build(&assets),
+            ));
     }
 }
 
@@ -209,11 +203,12 @@ fn on_accept(
 
 /// Екран встановлення: хід завантаження зверху, список змін під ним.
 fn open_screen(commands: &mut Commands, assets: &AssetServer, release: &Release) {
-    let (root, body) = temple::spawn_screen(
+    let (root, body) = spawn_screen(
         commands,
         assets,
         "АВТООНОВЛЕННЯ ГРИ",
         "ПЕРЕВІРКА ТА ВСТАНОВЛЕННЯ ОНОВЛЕНЬ",
+        Frame::Narrow,
     );
     let section = |height: f32| {
         (
@@ -227,9 +222,7 @@ fn open_screen(commands: &mut Commands, assets: &AssetServer, release: &Release)
             },
         )
     };
-    let status = commands
-        .spawn((text(assets, "", 16.0), TextLayout::justify(Justify::Center)))
-        .id();
+    let status = commands.spawn(centered_text(assets, "", 16.0)).id();
     let progress = commands
         .spawn(section(168.0))
         .with_children(|section| {
@@ -257,67 +250,26 @@ fn open_screen(commands: &mut Commands, assets: &AssetServer, release: &Release)
                     ..default()
                 })
                 .with_children(|row| {
-                    spawn_bar(row, assets, 400.0, ());
-                    row.spawn(laurel(assets, false, 58.0, px(-34), px(-11)));
-                    row.spawn(laurel(assets, true, 58.0, px(-34), px(-11)));
+                    spawn_bar(row, assets, 400.0);
+                    row.spawn(laurels(assets, 58.0, px(-34), px(-11)));
                 });
         })
         .id();
 
-    let notes = commands
-        .spawn((
-            Notes,
-            ScrollArea,
-            Node {
-                flex_grow: 1.0,
-                // Інакше довгий текст розтягнув би список замість прокрутки.
-                flex_basis: px(0),
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
-            children![(
-                text(assets, &notes_list(&release.notes), 15.0),
-                Node {
-                    width: percent(100),
-                    // Прокрутка працює для вмісту, який не стискається.
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-            )],
-        ))
-        .id();
-    let scrollbar = commands
-        .spawn((
-            NotesScrollbar,
-            Scrollbar::new(notes, ControlOrientation::Vertical, 24.0),
-            Visibility::Hidden,
-            Node {
-                width: px(8),
-                height: percent(100),
-                border_radius: BorderRadius::all(px(4)),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.3, 0.22, 0.12, 0.3)),
-            children![(
-                ScrollbarThumb {
-                    border_radius: BorderRadius::all(px(4)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.69, 0.47, 0.16)),
-            )],
-        ))
-        .id();
+    let scroll = scroll::spawn(commands, true);
+    commands
+        .entity(scroll.content)
+        .with_child(text(assets, &notes_list(&release.notes), 15.0));
     let list = commands
         .spawn(Node {
             width: percent(100),
             flex_grow: 1.0,
             flex_basis: px(0),
             min_height: px(0),
-            column_gap: px(10),
             padding: UiRect::axes(px(8), px(4)),
             ..default()
         })
-        .add_children(&[notes, scrollbar])
+        .add_child(scroll.root)
         .id();
     let patch = commands
         .spawn(section(204.0))
@@ -343,9 +295,7 @@ fn open_screen(commands: &mut Commands, assets: &AssetServer, release: &Release)
             Node {
                 height: px(34),
                 column_gap: px(10),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
+                ..centered()
             },
             children![
                 (
@@ -488,39 +438,6 @@ fn size(bytes: u64) -> String {
         format!("{:.2} ГБ", mb / 1024.0)
     };
     text.replace('.', ",")
-}
-
-/// Стрілки прокручують список змін так само, як коліщатко миші.
-fn scroll_notes_with_keys(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut notes: Query<(&ComputedNode, &mut ScrollPosition), With<Notes>>,
-) {
-    let direction = keys.pressed(KeyCode::ArrowDown) as i8 - keys.pressed(KeyCode::ArrowUp) as i8;
-    if direction == 0 {
-        return;
-    }
-    for (node, mut position) in &mut notes {
-        let range = (node.content_size().y - node.size().y) * node.inverse_scale_factor();
-        position.y =
-            (position.y + direction as f32 * 260.0 * time.delta_secs()).clamp(0.0, range.max(0.0));
-    }
-}
-
-/// Смуга прокрутки потрібна, лише коли список не вміщується.
-fn show_scrollbar(
-    notes: Query<&ComputedNode, With<Notes>>,
-    mut scrollbars: Query<&mut Visibility, With<NotesScrollbar>>,
-) {
-    let overflows = notes
-        .iter()
-        .any(|node| node.content_size().y > node.size().y + 1.0);
-    for mut visibility in &mut scrollbars {
-        visibility.set_if_neq(match overflows {
-            true => Visibility::Inherited,
-            false => Visibility::Hidden,
-        });
-    }
 }
 
 fn spin(time: Res<Time>, mut spinners: Query<&mut UiTransform, With<Spinner>>) {
